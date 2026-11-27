@@ -57,7 +57,7 @@ stop_daemon() {
     [ -x "$SERVICE_FILE" ] && "$SERVICE_FILE" stop >/dev/null 2>&1
     sleep 1
     for pid in $(pgrep -f "$NOTIF\$"); do kill "$pid" 2>/dev/null && echo "Stopped leftover PID $pid"; done
-    pkill -f "tail -n0 -F /mnt/wifi5/mainlogs/voucher-" 2>/dev/null
+    for pid in $(pgrep -f "^tail -n0 -F /mnt/wifi5/mainlogs/voucher-"); do kill "$pid" 2>/dev/null; done
     rm -f /var/run/notif.pid
 }
 

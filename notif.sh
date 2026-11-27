@@ -322,7 +322,7 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 # A tail left over from a killed instance would duplicate every line
-pkill -f "tail -n0 -F $LOG_DIR/voucher-" 2>/dev/null
+for p in $(pgrep -f "^tail -n0 -F $LOG_DIR/voucher-"); do kill "$p" 2>/dev/null; done   # no pkill in BusyBox
 start_tail
 while true; do
     if read -t 1 -r line <&3; then
