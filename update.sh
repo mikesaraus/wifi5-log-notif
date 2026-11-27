@@ -1,259 +1,137 @@
 #!/bin/sh
-# Simple notif.sh updater with automatic service creation
-# Adds a 23:45 sendinfo cron and removes it on --clean
-# Works from any directory (dynamic path detection)
+# notif.sh installer / updater (OpenWrt / WiFi5-Soft)
+#   - downloads notif.sh, checks it, keeps the old one as notif.sh.bak
+#   - procd service /etc/init.d/notif (restarts notif.sh if it dies)
+#   - cron: device report 4x a day (only added if no sendinfo line exists yet)
+# Works from any directory: notif.sh and .env live next to this file.
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")"
 NOTIF="$SCRIPT_DIR/notif.sh"
 SERVICE_FILE="/etc/init.d/notif"
+NOTIF_URL="${NOTIF_URL:-https://raw.githubusercontent.com/mikesaraus/wifi5-log-notif/refs/heads/main/notif.sh}"
+SENDINFO_CRON="59 23,5,11,17 * * * $NOTIF --action sendinfo >/dev/null 2>&1"
+OLD_RESTART_CRON="$SERVICE_FILE restart"   # older versions restarted daily; no longer needed
 
-# Existing midnight restart cron (keeps previous behavior)
-CRON_RESTART_CMD="$SERVICE_FILE restart"
-CRON_RESTART="1 0 * * * $CRON_RESTART_CMD"
-
-# New sendinfo cron (23:45) — uses dynamic path to notif.sh
-SENDINFO_CRON_TIME="45 23 * * *"
-# Use absolute NOTIF path in the cron line; redirect to /dev/null
-SENDINFO_CRON="${SENDINFO_CRON_TIME} ${NOTIF} --action sendinfo >/dev/null 2>&1"
-
-# Helper: safely get current crontab (empty string if none)
-_current_cron() {
-    crontab -l 2>/dev/null || true
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo "  --new-service  Recreate the service file (use once to move to the procd service)"
+    echo "  --clean        Stop and remove the service and cron jobs"
+    echo "  --no-cron      Don't add the report cron, and remove existing ones"
+    echo "  -h, --help     Show this help"
+    echo "Env: NOTIF_URL=<raw url> to install from another branch"
 }
 
-# Function to setup cron jobs
-setup_cron_job() {
-    echo "Setting up cron jobs..."
-
-    existing="$(_current_cron)"
-
-    # Add restart cron if not present
-    if echo "$existing" | grep -Fq "$CRON_RESTART_CMD"; then
-        echo "Restart cron already exists"
-    else
-        echo "Adding restart cron: $CRON_RESTART"
-        (echo "$existing"; echo "$CRON_RESTART") | crontab -
-    fi
-
-    # Refresh variable (in case crontab updated)
-    existing="$(_current_cron)"
-
-    # Add sendinfo cron if not present
-    # Use fixed-string match for the NOTIF path to avoid false positives
-    if echo "$existing" | grep -Fq "$NOTIF --action sendinfo"; then
-        echo "Sendinfo cron already exists"
-    else
-        echo "Adding sendinfo cron: $SENDINFO_CRON"
-        (echo "$existing"; echo "$SENDINFO_CRON") | crontab -
-    fi
-
-    echo "Cron setup done."
-}
-
-# Function to remove cron jobs
-remove_cron_job() {
-    echo "Removing cron jobs..."
-
-    existing="$(_current_cron)"
-
-    # If nothing in crontab, exit
-    if [ -z "$existing" ]; then
-        echo "No crontab for root; nothing to remove."
-        return 0
-    fi
-
-    # Remove lines containing the restart command
-    echo "$existing" | grep -vF "$CRON_RESTART_CMD" | grep -vF "$NOTIF --action sendinfo" | crontab -
-    echo "Cron jobs removed (if they existed)."
-}
-
-# Function to clean up service and cron job
-clean_service() {
-    echo "=== Cleaning up notif service ==="
-
-    # Stop service if running
-    if [ -f "$SERVICE_FILE" ]; then
-        echo "Stopping notif service..."
-        "$SERVICE_FILE" stop 2>/dev/null || true
-    fi
-
-    # Kill any remaining processes by matching the exact NOTIF path
-    echo "Killing any remaining notif processes matching $NOTIF..."
-    # use pgrep -f if available, otherwise fallback to ps+grep
-    if command -v pgrep >/dev/null 2>&1; then
-        pids=$(pgrep -f "$NOTIF" || true)
-    else
-        pids="$(ps | grep "$NOTIF" | grep -v "grep" | awk '{print $1}')"
-    fi
-    for pid in $pids; do
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null && echo "Killed PID $pid"
-    done
-
-    # Disable service
-    if [ -f "$SERVICE_FILE" ]; then
-        echo "Disabling service..."
-        "$SERVICE_FILE" disable 2>/dev/null || true
-    fi
-
-    # Remove service file
-    if [ -f "$SERVICE_FILE" ]; then
-        rm -f "$SERVICE_FILE"
-        echo "Removed service file: $SERVICE_FILE"
-    fi
-
-    # Remove PID file
-    rm -f /var/run/notif.pid 2>/dev/null && echo "Removed PID file"
-
-    # Remove cron job
-    remove_cron_job
-
-    echo "Cleanup completed"
-    exit 0
-}
-
-# Parse command line arguments
-FORCE_NEW_SERVICE=0
-CLEAN_SERVICE=0
-NO_CRON=0
-
+FORCE_NEW_SERVICE=0; CLEAN_SERVICE=0; NO_CRON=0
 for arg in "$@"; do
     case "$arg" in
-        --new-service)
-            FORCE_NEW_SERVICE=1
-            ;;
-        --clean)
-            CLEAN_SERVICE=1
-            ;;
-        --no-cron)
-            NO_CRON=1
-            ;;
-        --help|-h)
-            echo "Usage: $0 [OPTIONS]"
-            echo "Options:"
-            echo "  --new-service    Force recreate the service file"
-            echo "  --clean          Remove and disable service, remove cron job"
-            echo "  --no-cron        Do not add or keep cron job"
-            echo "  --help, -h       Show this help"
-            exit 0
-            ;;
+        --new-service) FORCE_NEW_SERVICE=1 ;;
+        --clean) CLEAN_SERVICE=1 ;;
+        --no-cron) NO_CRON=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $arg"; usage; exit 2 ;;
     esac
 done
 
-# Handle clean operation
-if [ "$CLEAN_SERVICE" -eq 1 ]; then
-    clean_service
-fi
+cron_without() { crontab -l 2>/dev/null | grep -vF "$1"; }
 
-# Handle cron job
-if [ "$NO_CRON" -eq 1 ]; then
-    echo "Skipping cron job setup (--no-cron specified)"
-    remove_cron_job
-else
-    setup_cron_job
-fi
+remove_cron_jobs() {
+    cron_without "$NOTIF --action sendinfo" | grep -vF "$OLD_RESTART_CRON" | crontab -
+    echo "Report cron removed"
+}
 
-# Function to create init.d service
+setup_cron_jobs() {
+    if crontab -l 2>/dev/null | grep -qF "$OLD_RESTART_CRON"; then
+        cron_without "$OLD_RESTART_CRON" | crontab -
+        echo "Removed the old daily restart cron (not needed any more)"
+    fi
+    if crontab -l 2>/dev/null | grep -qF "$NOTIF --action sendinfo"; then
+        echo "Report cron already exists, kept as is"
+    else
+        (crontab -l 2>/dev/null; echo "$SENDINFO_CRON") | crontab -
+        echo "Added report cron: 23:59, 05:59, 11:59, 17:59"
+    fi
+}
+
+# Stop the service (old or new style) and anything it left behind
+stop_daemon() {
+    [ -x "$SERVICE_FILE" ] && "$SERVICE_FILE" stop >/dev/null 2>&1
+    sleep 1
+    for pid in $(pgrep -f "$NOTIF\$"); do kill "$pid" 2>/dev/null && echo "Stopped leftover PID $pid"; done
+    pkill -f "tail -n0 -F /mnt/wifi5/mainlogs/voucher-" 2>/dev/null
+    rm -f /var/run/notif.pid
+}
+
 create_service() {
-    echo "Creating notif service..."
-    cat > "$SERVICE_FILE" << 'EOF'
+    cat > "$SERVICE_FILE" <<EOF
 #!/bin/sh /etc/rc.common
-# notif.sh daemon service
-# Auto-created by update.sh
-
+# notif.sh daemon (procd: restarted automatically if it exits). Created by update.sh
+USE_PROCD=1
 START=99
 STOP=10
 
-EXTRA_COMMANDS="status"
-EXTRA_HELP="    status  Check if notif.sh is running"
-
-start() {
-    echo "Starting notif.sh"
-    /path/to/notif.sh >/dev/null 2>&1 &
-    echo $! > /var/run/notif.pid
-    echo "Started with PID: $!"
-}
-
-stop() {
-    echo "Stopping notif.sh"
-    [ -f /var/run/notif.pid ] && {
-        pid=$(cat /var/run/notif.pid)
-        kill $pid 2>/dev/null
-        rm -f /var/run/notif.pid
-        echo "Stopped PID: $pid"
-    }
-    killall notif.sh 2>/dev/null && echo "Cleaned up stray processes"
-}
-
-restart() {
-    stop
-    sleep 2
-    start
-}
-
-status() {
-    if [ -f /var/run/notif.pid ]; then
-        pid=$(cat /var/run/notif.pid)
-        if kill -0 $pid 2>/dev/null; then
-            echo "notif.sh is running with PID: $pid"
-            return 0
-        else
-            echo "notif.sh PID file exists but process is dead (PID: $pid)"
-            rm -f /var/run/notif.pid
-            return 1
-        fi
-    else
-        if pgrep -f "notif.sh" >/dev/null; then
-            echo "notif.sh is running but no PID file found"
-            echo "Running PIDs: $(pgrep -f 'notif.sh' | tr '\n' ' ')"
-            return 0
-        else
-            echo "notif.sh is not running"
-            return 3
-        fi
-    fi
+start_service() {
+	procd_open_instance
+	procd_set_param command /bin/sh $NOTIF
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
 }
 EOF
-
-    # Update the path in the service file to use the dynamic NOTIF
-    sed -i "s|/path/to/notif.sh|$NOTIF|g" "$SERVICE_FILE"
-
-    chmod +x "$SERVICE_FILE"
-    echo "Service created at $SERVICE_FILE"
+    chmod 755 "$SERVICE_FILE"
+    "$SERVICE_FILE" enable
+    echo "Service created: $SERVICE_FILE (procd, auto-restart)"
 }
 
-# Handle service creation
-if [ "$FORCE_NEW_SERVICE" -eq 1 ]; then
-    echo "Force recreating service file..."
-    create_service
-    echo "Enabling notif service to start on boot..."
-    /etc/init.d/notif enable
-elif [ ! -f "$SERVICE_FILE" ]; then
-    create_service
-    echo "Enabling notif service to start on boot..."
-    /etc/init.d/notif enable
+if [ "$CLEAN_SERVICE" -eq 1 ]; then
+    echo "=== Removing notif service ==="
+    stop_daemon
+    [ -f "$SERVICE_FILE" ] && { "$SERVICE_FILE" disable 2>/dev/null; rm -f "$SERVICE_FILE"; echo "Removed $SERVICE_FILE"; }
+    remove_cron_jobs
+    echo "Cleanup completed"
+    exit 0
 fi
 
-echo "Stopping notif service..."
-/etc/init.d/notif stop 2>/dev/null || echo "Service not running or already stopped"
-
-echo "Downloading new notif.sh..."
-wget -O "$NOTIF.tmp" https://raw.githubusercontent.com/mikesaraus/wifi5-log-notif/refs/heads/main/notif.sh
-
-if [ $? -eq 0 ]; then
-    mv "$NOTIF.tmp" "$NOTIF"
-    chmod +x "$NOTIF"
-    echo "Download successful"
+# 1) Download and check before touching anything
+echo "Downloading notif.sh..."
+TMP="$NOTIF.tmp"
+rm -f "$TMP"
+if wget -T 30 -qO "$TMP" "$NOTIF_URL" && [ -s "$TMP" ] \
+    && head -n 1 "$TMP" | grep -q '^#!/bin/sh' && sh -n "$TMP" 2>/dev/null; then
+    NEW_OK=1
+    echo "Download OK and checked"
 else
-    echo "Download failed, keeping existing version"
-    rm -f "$NOTIF.tmp" 2>/dev/null
+    NEW_OK=0
+    rm -f "$TMP"
+    echo "Download failed or the file is not a valid script; keeping the current notif.sh"
 fi
 
-echo "Starting notif service..."
-/etc/init.d/notif start
-
-if [ "$NO_CRON" -eq 1 ]; then
-    echo "Update completed (without cron job)"
+# 2) Settings file
+ENV_FILE="$SCRIPT_DIR/.env"
+if [ -f "$ENV_FILE" ]; then
+    chmod 600 "$ENV_FILE"
+    ( . "$ENV_FILE"; [ -n "$BOT_TOKEN" ] && [ -n "$CHAT_ID" ] ) \
+        || echo "WARNING: BOT_TOKEN or CHAT_ID missing in $ENV_FILE; nothing will be sent"
 else
-    echo "Update completed"
-    echo "Cron jobs ensured (restart at 00:01 and sendinfo at 23:45)"
+    echo "WARNING: $ENV_FILE not found. Create it with:"
+    echo "  CHAT_ID=<telegram chat id>"
+    echo "  BOT_TOKEN=<telegram bot token>"
 fi
+
+# 3) Cron
+if [ "$NO_CRON" -eq 1 ]; then remove_cron_jobs; else setup_cron_jobs; fi
+
+# 4) Swap with the service stopped (a few seconds without alerts)
+stop_daemon
+if [ "$FORCE_NEW_SERVICE" -eq 1 ] || [ ! -f "$SERVICE_FILE" ]; then create_service; fi
+if [ "$NEW_OK" -eq 1 ]; then
+    [ -f "$NOTIF" ] && cp -p "$NOTIF" "$NOTIF.bak"
+    mv "$TMP" "$NOTIF"
+    chmod 755 "$NOTIF"
+    echo "Installed new notif.sh (previous one: $NOTIF.bak)"
+fi
+"$SERVICE_FILE" start
+sleep 2
+
+# 5) Report
+if pgrep -f "$NOTIF\$" >/dev/null; then echo "notif.sh is running"; else echo "WARNING: notif.sh is not running"; fi
+echo "notif.sh sha256: $(sha256sum "$NOTIF" | cut -d' ' -f1)"
+echo "Update completed"
