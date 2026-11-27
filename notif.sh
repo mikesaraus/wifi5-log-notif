@@ -2,8 +2,11 @@
 # Wifi5Soft Log Notification @Telegram
 # https://github.com/mikesaraus/wifi5-log-notif
 # Install/update: sh update.sh  (see update.sh --help). Settings: .env next to this file.
-# Usage: notif.sh                    follow the voucher log (daemon, /etc/init.d/notif)
-#        notif.sh --action sendinfo  send the device report once (cron)
+# Usage: notif.sh --list                    show the alert types and which are on
+#        notif.sh --enable TYPE... | all     turn alert types on  (--disable: off)
+#        notif.sh --action sendinfo          send the device report once (cron)
+#        notif.sh                            follow the voucher log (daemon, /etc/init.d/notif)
+# Default: only the device report is on; customer alerts are off until enabled.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env}"
@@ -22,6 +25,13 @@ FIFO="${FIFO:-/tmp/wifi5_logfifo}"
 INACTIVITY=2
 MAX_BUFFER_AGE=30
 
+# Alert switches (1 = on, 0 = off), saved in notif.conf next to this script
+NOTIF_CONF="${NOTIF_CONF:-$SCRIPT_DIR/notif.conf}"
+NOTIF_SERVICE="${NOTIF_SERVICE:-/etc/init.d/notif}"
+TYPES="report sale expired points trial"
+NOTIF_REPORT=1; NOTIF_SALE=0; NOTIF_EXPIRED=0; NOTIF_POINTS=0; NOTIF_TRIAL=0
+[ -f "$NOTIF_CONF" ] && . "$NOTIF_CONF"
+
 . /usr/share/libubox/jshn.sh
 
 system_log() {
@@ -35,6 +45,50 @@ trim_log() {
     [ -f "$NOTIF_LOG" ] || return 0
     [ "$(wc -c < "$NOTIF_LOG")" -gt 204800 ] || return 0
     tail -n 500 "$NOTIF_LOG" > "$NOTIF_LOG.tmp" && mv "$NOTIF_LOG.tmp" "$NOTIF_LOG"
+}
+
+type_var() { echo "NOTIF_$(echo "$1" | tr 'a-z' 'A-Z')"; }
+is_on() { eval "[ \"\${$(type_var "$1"):-0}\" = 1 ]"; }
+events_on() { for t in sale expired points trial; do is_on "$t" && return 0; done; return 1; }
+type_desc() {
+    case "$1" in
+        report)  echo "Device report by cron, 4x a day (uptime, temp, CPU, RAM, sales today, ngrok)" ;;
+        sale)    echo "Customer inserts coins / logs in / extends time (with sales today)" ;;
+        expired) echo "Customer session expired" ;;
+        points)  echo "Customer redeemed points" ;;
+        trial)   echo "Customer trial login" ;;
+    esac
+}
+list_types() {
+    echo "Telegram alerts (settings: $NOTIF_CONF)"
+    for t in $TYPES; do
+        if is_on "$t"; then st="ON "; else st="off"; fi
+        printf "  %-8s %s  %s\n" "$t" "$st" "$(type_desc "$t")"
+    done
+    echo "Change: $0 --enable TYPE... | --disable TYPE...   (TYPE: $TYPES, or all)"
+}
+save_conf() {
+    {
+        echo "# notif.sh alert switches: 1 = on, 0 = off. Change with notif.sh --enable/--disable TYPE"
+        for t in $TYPES; do v=$(type_var "$t"); eval "echo \"$v=\${$v:-0}\""; done
+    } > "$NOTIF_CONF.tmp" && mv "$NOTIF_CONF.tmp" "$NOTIF_CONF"
+}
+# set_types 1|0 TYPE...  (saves, and restarts the service if a customer alert changed)
+set_types() {
+    local val=$1 list="" t ev=0
+    shift
+    [ $# -gt 0 ] || { echo "Name at least one type: $TYPES, or all"; exit 2; }
+    for t in "$@"; do [ "$t" = "all" ] && list="$list $TYPES" || list="$list $t"; done
+    for t in $list; do
+        case " $TYPES " in *" $t "*) ;; *) echo "Unknown type: $t (types: $TYPES, or all)"; exit 2 ;; esac
+        eval "$(type_var "$t")=$val"
+        [ "$t" != "report" ] && ev=1
+    done
+    save_conf
+    list_types
+    if [ "$ev" = 1 ] && [ -x "$NOTIF_SERVICE" ]; then
+        "$NOTIF_SERVICE" restart >/dev/null 2>&1 && echo "Service restarted to apply the change"
+    fi
 }
 
 get_logfile() {
@@ -167,6 +221,11 @@ send_telegram() {
 }
 
 send_device_info() {
+    if ! is_on report; then
+        echo "The report alert is off (turn on: $0 --enable report)"
+        system_log "Report skipped (off)"
+        return 0
+    fi
     load_vendo_config
     load_sales
     load_ngrok
@@ -215,7 +274,15 @@ $(printf "%b" "$buffer")
 EOF
 
     if [ -n "$new_lines" ]; then
-        local user_info name profile vendo_name title sales_info ngrok_info trimmed
+        local user_info name profile vendo_name title sales_info ngrok_info trimmed kind=sale
+        if printf "%s" "$new_lines" | grep -qi 'expired'; then kind=expired
+        elif printf "%s" "$new_lines" | grep -qi 'Deducted Point'; then kind=points
+        elif printf "%s" "$new_lines" | grep -qi 'Trial Login'; then kind=trial; fi
+        if ! is_on "$kind"; then
+            debug_log "Skipped $kind alert (off)"
+            buffer=""
+            return
+        fi
         local basefile="$WIFI5/base-id/$current_id"
         if [ -r "$basefile" ]; then
             name=$(sed -n 's/.*"name":"\([^"]*\)".*/\1/p;q' "$basefile")
@@ -233,17 +300,14 @@ EOF
         if [ -n "$profile" ]; then vendo_name="$profile"
         else load_vendo_config; vendo_name="$VENDO_NAME"; fi
 
-        title="🛜 ${vendo_name} - Vendo Update"
-        if printf "%s" "$new_lines" | grep -qi 'expired'; then
-            title="📴 ${vendo_name} - Session Expired"
-        elif printf "%s" "$new_lines" | grep -qi 'Deducted Point'; then
-            title="🎁 ${vendo_name} - Points Redeemed"
-        elif printf "%s" "$new_lines" | grep -qi 'Trial Login'; then
-            title="⌛ ${vendo_name} - Trial Login"
-        else
-            load_sales
-            sales_info="\\n💰 Sales Today\\nMain: ₱ ${MAIN_SALES}\\nSub Vendos: ₱ ${OTHER_SALES}"
-        fi
+        case "$kind" in
+            expired) title="📴 ${vendo_name} - Session Expired" ;;
+            points)  title="🎁 ${vendo_name} - Points Redeemed" ;;
+            trial)   title="⌛ ${vendo_name} - Trial Login" ;;
+            *)       title="🛜 ${vendo_name} - Vendo Update"
+                     load_sales
+                     sales_info="\\n💰 Sales Today\\nMain: ₱ ${MAIN_SALES}\\nSub Vendos: ₱ ${OTHER_SALES}" ;;
+        esac
 
         load_ngrok
         ngrok_info="\\n🚀 NGROK Info:\\n🔗 HTTP: ${NGROK_HTTP}\\n💻 TCP: ${NGROK_TCP}\\n"
@@ -268,11 +332,16 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --action|-a) ACTION="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --list|-l) list_types; exit 0 ;;
+        --enable) shift; set_types 1 "$@"; exit 0 ;;
+        --disable) shift; set_types 0 "$@"; exit 0 ;;
         --help|-h)
-            echo "Usage: $0 [--action sendinfo] [--dry-run]"
-            echo "  (no action)  follow today's voucher log and alert per customer (daemon)"
-            echo "  sendinfo     send the device report now and exit"
-            echo "  --dry-run    print messages instead of sending them"
+            echo "Usage: $0 [--list | --enable TYPE... | --disable TYPE... | --action sendinfo] [--dry-run]"
+            echo "  --list            show the alert types and which are on"
+            echo "  --enable/disable  turn alert types on/off (TYPE: $TYPES, or all)"
+            echo "  sendinfo          send the device report now and exit (cron)"
+            echo "  (no option)       follow today's voucher log for customer alerts (daemon)"
+            echo "  --dry-run         print messages instead of sending them"
             exit 0 ;;
         sendinfo|device_info|send_device_info) ACTION="$1"; shift ;;
         *) shift ;;
@@ -290,6 +359,11 @@ if [ -n "$ACTION" ]; then
 fi
 
 # ---------------- daemon: follow today's voucher log ----------------
+if ! events_on; then
+    # Nothing to watch: don't follow the log at all. --enable restarts the service.
+    system_log "All customer alerts are off; not following the log (see notif.sh --list)"
+    exec sleep 86400
+fi
 current_id=""
 buffer=""
 last_time=$(date +%s)

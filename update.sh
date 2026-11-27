@@ -135,6 +135,7 @@ fi
 sleep 2
 
 # 5) Report
-if pgrep -f "^/bin/sh $NOTIF\$" >/dev/null; then echo "notif.sh is running"; else echo "WARNING: notif.sh is not running"; fi
+echo "Service: $("$SERVICE_FILE" status 2>/dev/null)"
+sh "$NOTIF" --list
 echo "notif.sh sha256: $(sha256sum "$NOTIF" | cut -d' ' -f1)"
 echo "Update completed"
