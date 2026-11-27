@@ -21,6 +21,9 @@ usage() {
     echo "Env: NOTIF_URL=<raw url> to install from another branch"
 }
 
+# Finish even if the SSH session drops: a half-run update would leave the service stopped
+trap '' HUP PIPE
+
 FORCE_NEW_SERVICE=0; CLEAN_SERVICE=0; NO_CRON=0
 for arg in "$@"; do
     case "$arg" in
@@ -56,7 +59,7 @@ setup_cron_jobs() {
 stop_daemon() {
     [ -x "$SERVICE_FILE" ] && "$SERVICE_FILE" stop >/dev/null 2>&1
     sleep 1
-    for pid in $(pgrep -f "$NOTIF\$"); do kill "$pid" 2>/dev/null && echo "Stopped leftover PID $pid"; done
+    for pid in $(pgrep -f "^/bin/sh $NOTIF\$"); do kill "$pid" 2>/dev/null && echo "Stopped leftover PID $pid"; done
     for pid in $(pgrep -f "^tail -n0 -F /mnt/wifi5/mainlogs/voucher-"); do kill "$pid" 2>/dev/null; done
     rm -f /var/run/notif.pid
 }
@@ -132,6 +135,6 @@ fi
 sleep 2
 
 # 5) Report
-if pgrep -f "$NOTIF\$" >/dev/null; then echo "notif.sh is running"; else echo "WARNING: notif.sh is not running"; fi
+if pgrep -f "^/bin/sh $NOTIF\$" >/dev/null; then echo "notif.sh is running"; else echo "WARNING: notif.sh is not running"; fi
 echo "notif.sh sha256: $(sha256sum "$NOTIF" | cut -d' ' -f1)"
 echo "Update completed"
