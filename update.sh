@@ -35,22 +35,35 @@ for arg in "$@"; do
     esac
 done
 
-cron_without() { crontab -l 2>/dev/null | grep -vF "$1"; }
+# The crontab is only rewritten after it was read: "crontab -l | ... | crontab -" with a failed read
+# would install an empty crontab and silently drop every other job (vendo-keep, netwatch, ...).
+CRONTAB_FILE=/etc/crontabs/root
+cron_current() {
+    [ -e "$CRONTAB_FILE" ] || return 0        # no crontab yet: empty is correct
+    crontab -l 2>/dev/null && return 0
+    echo "Can't read the crontab; cron left unchanged" >&2
+    return 1
+}
+cron_remove() {  # cron_remove <text>...: drop the lines containing any of the texts, keep the rest
+    C=$(cron_current) || return 1
+    for t in "$@"; do C=$(printf '%s\n' "$C" | grep -vF "$t"); done
+    printf '%s\n' "$C" | sed '/^$/d' | crontab -
+}
+cron_has() { cron_current | grep -qF "$1"; }
 
 remove_cron_jobs() {
-    cron_without "$NOTIF --action sendinfo" | grep -vF "$OLD_RESTART_CRON" | crontab -
-    echo "Report cron removed"
+    cron_remove "$NOTIF --action sendinfo" "$OLD_RESTART_CRON" && echo "Report cron removed"
 }
 
 setup_cron_jobs() {
-    if crontab -l 2>/dev/null | grep -qF "$OLD_RESTART_CRON"; then
-        cron_without "$OLD_RESTART_CRON" | crontab -
-        echo "Removed the old daily restart cron (not needed any more)"
+    if cron_has "$OLD_RESTART_CRON"; then
+        cron_remove "$OLD_RESTART_CRON" && echo "Removed the old daily restart cron (not needed any more)"
     fi
-    if crontab -l 2>/dev/null | grep -qF "$NOTIF --action sendinfo"; then
+    if cron_has "$NOTIF --action sendinfo"; then
         echo "Report cron already exists, kept as is"
     else
-        (crontab -l 2>/dev/null; echo "$SENDINFO_CRON") | crontab -
+        C=$(cron_current) || return 1
+        printf '%s\n%s\n' "$C" "$SENDINFO_CRON" | sed '/^$/d' | crontab -
         echo "Added report cron: 23:59, 05:59, 11:59, 17:59"
     fi
 }
